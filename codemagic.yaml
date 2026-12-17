@@ -1,0 +1,141 @@
+# Codemagic — build do app Android "Estudos".
+# O arquivo precisa ficar na RAIZ do repositório (junto de settings.gradle.kts).
+#
+# Máquina de build: mac_mini_m2 (a que o plano gratuito do Codemagic oferece e que já traz
+# o Android SDK instalado). Se o seu plano incluir Linux, pode trocar por `linux_x2` ou `linux`.
+#
+# Máquina: mac_mini_m2 (macOS, Apple Silicon). É a instância incluída no plano gratuito do Codemagic;
+# instâncias Linux (ex.: linux_x2) dão o erro "instance type is not available with the current billing plan".
+# O Android SDK, o Gradle e o Java já vêm instalados nela. Se o seu plano pago incluir Linux, pode trocar por linux_x2.
+#
+# Dois fluxos de trabalho:
+#   1) android-debug    -> gera um APK de debug, instalável direto no celular. NÃO exige nenhuma configuração.
+#   2) android-release  -> gera APK + AAB assinados. Exige o keystore cadastrado no Codemagic (veja abaixo).
+
+definitions:
+  # Reaproveitado pelos dois fluxos.
+  scripts:
+    - &configurar_sdk
+      name: Apontar o Android SDK
+      script: |
+        echo "sdk.dir=$ANDROID_SDK_ROOT" > "$CM_BUILD_DIR/local.properties"
+    - &preparar_wrapper
+      name: Preparar o Gradle Wrapper (gradlew)
+      script: |
+        # O gradle-wrapper.jar é um binário e não vem no projeto. Gera-se um aqui, numa pasta
+        # temporária com um settings.gradle vazio (o Gradle recusa rodar fora de um "build"),
+        # na mesma versão de gradle-wrapper.properties (8.10.2).
+        if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+          WRAP_DIR="$(mktemp -d)"
+          touch "$WRAP_DIR/settings.gradle"
+          if (cd "$WRAP_DIR" && gradle wrapper --gradle-version 8.10.2 --distribution-type bin --no-daemon) \
+             && [ -f "$WRAP_DIR/gradlew" ] && [ -f "$WRAP_DIR/gradle/wrapper/gradle-wrapper.jar" ]; then
+            cp "$WRAP_DIR/gradlew" "$WRAP_DIR/gradlew.bat" .
+            mkdir -p gradle/wrapper
+            cp "$WRAP_DIR/gradle/wrapper/gradle-wrapper.jar" gradle/wrapper/
+          else
+            echo "Aviso: não foi possível gerar o wrapper; usando o Gradle instalado na máquina."
+            printf '#!/bin/sh\nexec gradle "$@"\n' > gradlew
+          fi
+        fi
+        chmod +x ./gradlew
+        ./gradlew --version
+
+workflows:
+  # ---------------------------------------------------------------------------
+  # 1) APK de debug — o caminho mais simples para instalar e testar no celular
+  # ---------------------------------------------------------------------------
+  android-debug:
+    name: Android APK (debug)
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      java: 17
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+        - pattern: master
+          include: true
+          source: true
+      cancel_previous_builds: true
+    cache:
+      cache_paths:
+        - $HOME/.gradle/caches
+        - $HOME/.gradle/wrapper
+    scripts:
+      - *configurar_sdk
+      - *preparar_wrapper
+      - name: Testes unitários (parser de TXT)
+        script: |
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+        # Se um teste falhar, o APK ainda é gerado para você poder testar o app.
+        ignore_failure: true
+      - name: Gerar APK de debug
+        script: |
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+    artifacts:
+      - app/build/outputs/**/*.apk
+      - app/build/reports/tests/**/*
+    # Para receber o APK por e-mail, descomente e troque pelo seu endereço:
+    # publishing:
+    #   email:
+    #     recipients:
+    #       - seu-email@exemplo.com
+    #     notify:
+    #       success: true
+    #       failure: true
+
+  # ---------------------------------------------------------------------------
+  # 2) APK + AAB assinados (release)
+  #
+  # Antes de usar:
+  #   a) No Codemagic: Teams > (seu time) > Code signing identities > Android keystores > Upload keystore.
+  #      Use exatamente o nome de referência "estudos_keystore" (ou altere abaixo).
+  #   b) Para criar um keystore (uma única vez, guarde o arquivo e as senhas!):
+  #        keytool -genkeypair -v -keystore estudos.jks -alias estudos -keyalg RSA -keysize 2048 -validity 10000
+  #   Disparo: manual, ou ao criar uma tag que comece com "v" (ex.: v0.2.0).
+  # ---------------------------------------------------------------------------
+  android-release:
+    name: Android APK + AAB (release assinado)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      java: 17
+      android_signing:
+        - estudos_keystore
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: 'v*'
+          include: true
+      cancel_previous_builds: false
+    cache:
+      cache_paths:
+        - $HOME/.gradle/caches
+        - $HOME/.gradle/wrapper
+    scripts:
+      - *configurar_sdk
+      - *preparar_wrapper
+      - name: Criar key.properties a partir do keystore do Codemagic
+        script: |
+          cat > "$CM_BUILD_DIR/key.properties" <<PROPS
+          storePassword=$CM_KEYSTORE_PASSWORD
+          keyPassword=$CM_KEY_PASSWORD
+          keyAlias=$CM_KEY_ALIAS
+          storeFile=$CM_KEYSTORE_PATH
+          PROPS
+      - name: Testes unitários (parser de TXT)
+        script: |
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+      - name: Gerar APK e AAB assinados
+        script: |
+          ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+    artifacts:
+      - app/build/outputs/**/*.apk
+      - app/build/outputs/**/*.aab
+      - app/build/reports/tests/**/*
